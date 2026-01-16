@@ -1,0 +1,264 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <Keypad.h>
+#include <Servo.h>
+#include <sEOS.h>
+#include <string.h> 
+
+// ================== LCD SPI SETUP ==================
+#define LCD_CS D10
+SPISettings lcdSPISettings(100000, MSBFIRST, SPI_MODE3);
+
+void lcdWrite(byte x) {
+    digitalWrite(LCD_CS, LOW);
+    SPI.beginTransaction(lcdSPISettings);
+    SPI.transfer(x);
+    SPI.endTransaction();
+    digitalWrite(LCD_CS, HIGH);
+    delay(1);
+}
+
+void lcdClear() {
+    lcdWrite(0xFE);
+    lcdWrite(0x51);
+    delay(1);
+}
+
+void lcdSetCursor(uint8_t col, uint8_t row) {
+    uint8_t addr = (row == 0) ? (0x00 + col) : (0x40 + col);
+    lcdWrite(0xFE);
+    lcdWrite(0x45);
+    lcdWrite(addr);
+    delay(1);
+}
+
+void lcdPrint(const char *text) {
+    while (*text) {
+        lcdWrite((uint8_t)*text++);
+    }
+    delay(1);
+}
+
+// ================== KEYPAD SETUP ==================
+#define R1 D12
+#define R2 D3
+#define R3 D4
+#define R4 D5
+#define C1 D6
+#define C2 D7
+#define C3 D8
+#define C4 D9
+
+byte rowPins[4] = {R1, R2, R3, R4};
+byte colPins[4] = {C1, C2, C3, C4};
+
+char keys[4][4] = {
+  {'1','4','7','A'},
+  {'2','5','8','0'},
+  {'3','6','9','B'},
+  {'F','E','D','C'}
+};
+
+Keypad keypad = Keypad(makeKeymap(keys), rowPins, colPins, 4, 4);
+
+// ================== SERVO SETUP (smooth, non-blocking) ==================
+Servo myServo;
+#define SERVO_PIN D14
+
+int servoPos = 0;          // current servo angle (deg)
+int servoTarget = 0;       // desired angle
+bool servoAttached = false;
+bool servoMoving = false;
+const int SERVO_STEP = 5;  // degrees per tick (adjust to control speed)
+
+// === Hold time configuration ===
+// Number of sEOS ticks to wait after the servo reaches the OPEN position
+// before starting the close movement.
+// With sEOS tick = 20 Hz -> 1 tick = 50 ms. So 40 ticks = 2.0 s by default.
+const uint16_t OPEN_HOLD_TICKS = 40;
+volatile uint16_t openHoldCounter = 0;
+
+// helper functions
+void startServoTo(int targetAngle) {
+  servoTarget = constrain(targetAngle, 0, 180);
+  if (!servoAttached) {
+    myServo.attach(SERVO_PIN);
+    servoAttached = true;
+    // Immediately write current pos to avoid jumps
+    myServo.write(servoPos);
+  }
+  servoMoving = true;
+}
+
+void stopServoIfIdle() {
+  if (servoAttached && !servoMoving) {
+    myServo.detach();
+    servoAttached = false;
+  }
+}
+
+// ================== CODE / STATE ==================
+char code[5] = {0};       // store entered digits + '\0'
+byte idx = 0;             // index into code
+const char correctCode[] = "0099";
+bool firstPress = false;
+
+enum SystemState {
+    STATE_INPUT,
+    STATE_CHECK,
+    STATE_GRANTED,
+    STATE_RESET
+};
+
+volatile SystemState currentState = STATE_INPUT;
+
+// single compteur variable (ticks from sEOS)
+volatile uint8_t compteur = 0;
+
+// ================== SEOS TICK CALLBACK ==================
+void sEOS_TickCallback() {
+    char key = keypad.getKey();
+
+    // --- Servo stepper: executed every tick to move smoothly ---
+    if (servoMoving) {
+        if (servoPos < servoTarget) {
+            servoPos = min(servoPos + SERVO_STEP, servoTarget);
+            myServo.write(servoPos);
+        } else if (servoPos > servoTarget) {
+            servoPos = max(servoPos - SERVO_STEP, servoTarget);
+            myServo.write(servoPos);
+        }
+        if (servoPos == servoTarget) {
+            servoMoving = false;
+            // detach only if returning to closed position (target == 0)
+            if (servoTarget == 0) {
+                stopServoIfIdle();
+            }
+            // if target != 0 (open), keep attached so barrier holds
+        }
+    }
+
+    switch(currentState) {
+
+        // ========== STATE_INPUT ==========
+        case STATE_INPUT:
+            if (!firstPress) {
+                firstPress = true;
+                lcdClear();
+                lcdSetCursor(0,0);
+                lcdPrint("Enter 4 digits:");
+                lcdSetCursor(0,1);
+            }
+
+            if (key && key >= '0' && key <= '9') {
+                if (idx < 4) {
+                    code[idx++] = key;
+                    lcdWrite('*'); 
+                }
+                if (idx == 4) {
+                    code[4] = '\0';
+                    currentState = STATE_CHECK;
+                    compteur = 0;
+                }
+            }
+            // optional: handle delete key 'C' or '*' if you want
+            break;
+
+        // ========== STATE_CHECK ==========
+        case STATE_CHECK:
+            if (++compteur == 2) { // small debounce/delay in ticks
+                compteur = 0;
+                lcdClear();
+                lcdSetCursor(0,0);
+
+                if (strcmp(code, correctCode) == 0) {
+                    lcdPrint("ACCESS GRANTED");
+                    // start non-blocking smooth open (0 -> 90)
+                    startServoTo(90);
+                    // reset hold counter; we'll begin counting after move finishes
+                    openHoldCounter = 0;
+                    currentState = STATE_GRANTED;
+                    // removed blocking delay(15)
+                    compteur = 0;
+                } else {
+                    lcdPrint("ACCESS DENIED");
+                    currentState = STATE_RESET;
+                    compteur = 0;
+                }
+            }
+            break;
+
+        // ========== STATE_GRANTED ==========
+        case STATE_GRANTED:
+            // Wait until servo has finished opening, then count hold ticks.
+            if (servoMoving) {
+                // while the servo is still moving to open, reset the hold counter
+                openHoldCounter = 0;
+            } else {
+                // servo reached open position; increment hold counter
+                if (++openHoldCounter >= OPEN_HOLD_TICKS) {
+                    // hold time elapsed -> start closing smoothly
+                    startServoTo(140);
+                    // move to RESET where we'll wait for closure and cleanup
+                    currentState = STATE_RESET;
+                    // reset compteur for RESET state timing
+                    compteur = 0;
+                    openHoldCounter = 0;
+                }
+            }
+            break;
+
+        // ========== STATE_RESET ==========
+        case STATE_RESET:
+            // If servo is still moving (closing), wait until movement completes
+            if (servoMoving) {
+                compteur = 0; // wait until movement is done
+            } else {
+                // servo finished (and if target==0 we already detached)
+                if (++compteur == 60) { // post-close delay before re-opening input
+                    compteur = 0;
+                    idx = 0;
+                    // ensure servo really detached/powered down
+                    stopServoIfIdle();
+                    memset(code, 0, sizeof(code));
+                    firstPress = false;
+                    lcdClear();
+                    lcdSetCursor(0,0);
+                    lcdPrint("Enter 4 digits:");
+                    lcdSetCursor(0,1);
+                    currentState = STATE_INPUT;
+                }
+            }
+            break;
+    }
+}
+
+// ================== SETUP ==================
+void setup() {
+    pinMode(LCD_CS, OUTPUT);
+    digitalWrite(LCD_CS, HIGH);
+    SPI.begin();
+    Serial.begin(115200);
+
+    // Start with servo detached (no power)
+    myServo.detach();
+    servoAttached = false;
+    servoMoving = false;
+    servoPos = 0;
+    servoTarget = 0;
+    openHoldCounter = 0;
+
+    lcdClear();
+    lcdSetCursor(0,0);
+    lcdPrint("Enter 4 digits:");
+    lcdSetCursor(0,1);
+
+    // Initialize sEOS using TIM6, 20 Hz tick rate, calling our callback
+    // Ensure sEOS library and TIM6 are supported on your core
+    sEOS_Init(TIM6, 20, HERTZ_FORMAT, sEOS_TickCallback);
+}
+
+// ================== LOOP ==================
+void loop() {
+    // Execution driven by sEOS tick callback
+}
